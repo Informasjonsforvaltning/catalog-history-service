@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"time"
 
 	"github.com/lestrrat-go/jwx/jwa"
@@ -44,7 +45,12 @@ func MockJwkStore() *httptest.Server {
 }
 
 func CreateMockJwt(expiresAt int64, auth *string, audience *[]string) *string {
+	return CreateMockJwtWithIssuer(expiresAt, auth, audience, os.Getenv("SSO_BASE_URI")+"/realms/fdk")
+}
+
+func CreateMockJwtWithIssuer(expiresAt int64, auth *string, audience *[]string, issuer string) *string {
 	t := jwt.New()
+	t.Set(jwt.IssuerKey, issuer)
 	t.Set(jwt.SubjectKey, `https://github.com/lestrrat-go/jwx/jwt`)
 	t.Set(jwt.IssuedAtKey, time.Now().Unix())
 	t.Set(jwt.ExpirationKey, expiresAt)
