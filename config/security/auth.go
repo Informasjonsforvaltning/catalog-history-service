@@ -6,6 +6,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Nerzal/gocloak/v13"
@@ -18,11 +19,27 @@ func respondWithError(c *gin.Context, code int, message interface{}) {
 	c.AbortWithStatusJSON(code, gin.H{"error": message})
 }
 
-func validateTokenAndParseAuthorities(token string) (string, int) {
-	client := gocloak.NewClient(env.KeycloakHost())
+// Shared so that gocloak's JWKS cache is reused between requests.
+var keycloakClient atomic.Pointer[gocloak.GoCloak]
 
-	ctx := context.Background()
+func decodeAccessToken(ctx context.Context, token string) (*jwt.MapClaims, error) {
+	client := keycloakClient.Load()
+	if client == nil {
+		client = gocloak.NewClient(env.KeycloakHost())
+		keycloakClient.Store(client)
+	}
 	_, claims, err := client.DecodeAccessToken(ctx, token, "fdk")
+	if err != nil && strings.Contains(err.Error(), "cannot find a key") {
+		// The signing key may be newer than the cached JWKS: fetch it again.
+		client = gocloak.NewClient(env.KeycloakHost())
+		keycloakClient.Store(client)
+		_, claims, err = client.DecodeAccessToken(ctx, token, "fdk")
+	}
+	return claims, err
+}
+
+func validateTokenAndParseAuthorities(token string) (string, int) {
+	claims, err := decodeAccessToken(context.Background(), token)
 
 	authorities := ""
 	errStatus := http.StatusOK
@@ -35,45 +52,42 @@ func validateTokenAndParseAuthorities(token string) (string, int) {
 		var v = jwt.NewValidator(
 			jwt.WithLeeway(5*time.Second),
 			jwt.WithAudience(env.SecurityValues.TokenAudience),
+			jwt.WithIssuer(env.KeycloakHost()+"/realms/fdk"),
 		)
 		validError := v.Validate(claims)
 		if validError != nil {
 			errStatus = http.StatusForbidden
 		}
 
-		authClaim := (*claims)["authorities"]
-		if authClaim != nil {
-			authorities = authClaim.(string)
+		if authClaim, ok := (*claims)["authorities"].(string); ok {
+			authorities = authClaim
 		}
 	}
 
 	return authorities, errStatus
 }
 
+func hasAuthority(authorities string, authority string) bool {
+	for _, a := range strings.Split(authorities, ",") {
+		if strings.TrimSpace(a) == authority {
+			return true
+		}
+	}
+	return false
+}
+
 func hasOrganizationWriteRole(authorities string, org string) bool {
 	sysAdminAuth := env.SecurityValues.SysAdminAuth
 	orgAdminAuth := fmt.Sprintf("%s:%s:%s", env.SecurityValues.OrgType, org, env.SecurityValues.AdminPermission)
 	orgWriteAuth := fmt.Sprintf("%s:%s:%s", env.SecurityValues.OrgType, org, env.SecurityValues.WritePermission)
-	if strings.Contains(authorities, sysAdminAuth) {
-		return true
-	} else if strings.Contains(authorities, orgAdminAuth) {
-		return true
-	} else if strings.Contains(authorities, orgWriteAuth) {
-		return true
-	} else {
-		return false
-	}
+	return hasAuthority(authorities, sysAdminAuth) ||
+		hasAuthority(authorities, orgAdminAuth) ||
+		hasAuthority(authorities, orgWriteAuth)
 }
 
 func hasOrganizationReadRole(authorities string, org string) bool {
 	orgReadAuth := fmt.Sprintf("%s:%s:%s", env.SecurityValues.OrgType, org, env.SecurityValues.ReadPermission)
-	if hasOrganizationWriteRole(authorities, org) {
-		return true
-	} else if strings.Contains(authorities, orgReadAuth) {
-		return true
-	} else {
-		return false
-	}
+	return hasOrganizationWriteRole(authorities, org) || hasAuthority(authorities, orgReadAuth)
 }
 
 func RequireWriteAuth() gin.HandlerFunc {
